@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 # ============== IMPOSTAZIONI (modificale come vuoi) ==============
-TOTAL_BUDGET_USD = 50        # il massimo TOTALE che accetti di perdere
+TOTAL_BUDGET_USD = 20        # il massimo TOTALE che accetti di perdere
 MAX_PER_TRADE_PCT = 5        # % del budget per singolo acquisto
 STOP_LOSS_PCT = 30           # stop-loss suggerito (lo imposti tu a mano)
 
