@@ -8,6 +8,7 @@ Uso:  python bot.py        -> scansione normale
 """
 import html
 import json
+import math
 import os
 import sys
 import time
@@ -149,16 +150,71 @@ def passes_filters(p):
 
 
 def rugcheck(mint):
-    """Ritorna (pericoli, avvisi) oppure None se il controllo non è disponibile."""
+    """Controllo completo via RugCheck. Ritorna (pericoli, avvisi) o None."""
+    for suffix in ("report/summary", "report"):
+        try:
+            d = get_json(f"https://api.rugcheck.xyz/v1/tokens/{mint}/{suffix}")
+        except Exception as e:
+            print("RugCheck", suffix, "non disponibile:", e)
+            continue
+        risks = d.get("risks")
+        if risks is None:
+            print("RugCheck", suffix, "risposta senza campo 'risks'")
+            continue
+        danger = [r.get("name", "?") for r in risks if r.get("level") == "danger"]
+        warn = [r.get("name", "?") for r in risks if r.get("level") == "warn"]
+        return danger, warn
+    return None
+
+
+def onchain_check(mint):
+    """Controllo di riserva direttamente sulla blockchain Solana:
+    verifica che mint authority e freeze authority siano state revocate."""
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [mint, {"encoding": "jsonParsed"}],
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.mainnet-beta.solana.com",
+        data=body,
+        headers={"Content-Type": "application/json", **UA},
+    )
     try:
-        d = get_json(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read().decode())
+        info = d["result"]["value"]["data"]["parsed"]["info"]
     except Exception as e:
-        print("RugCheck non disponibile", e)
+        print("Controllo on-chain non disponibile:", e)
         return None
-    risks = d.get("risks") or []
-    danger = [r.get("name", "?") for r in risks if r.get("level") == "danger"]
-    warn = [r.get("name", "?") for r in risks if r.get("level") == "warn"]
-    return danger, warn
+    danger = []
+    if info.get("mintAuthority"):
+        danger.append("Mint authority attiva (possono creare nuovi token)")
+    if info.get("freezeAuthority"):
+        danger.append("Freeze authority attiva (possono bloccare i tuoi token)")
+    return danger, []
+
+
+def safety_check(mint):
+    """Ritorna (pericoli, avvisi, completo) oppure None se nessun controllo funziona."""
+    res = rugcheck(mint)
+    if res is not None:
+        return res[0], res[1], True
+    res = onchain_check(mint)
+    if res is not None:
+        return res[0], res[1], False
+    return None
+
+
+def fmt_price(x):
+    """Prezzo leggibile anche per numeri molto piccoli (niente notazione scientifica)."""
+    if x >= 1:
+        return f"{x:,.4f}"
+    if x <= 0:
+        return "0"
+    decimals = min(12, max(4, -int(math.floor(math.log10(x))) + 3))
+    return f"{x:.{decimals}f}"
 
 
 def fmt_age(minutes):
@@ -181,13 +237,16 @@ def build_message(p, info, rug):
     max_trade = TOTAL_BUDGET_USD * MAX_PER_TRADE_PCT / 100
     stop_price = price * (1 - STOP_LOSS_PCT / 100)
 
-    if rug is None:
-        rug_line = "❓ Controllo rug NON disponibile: verificalo a mano su rugcheck.xyz"
+    danger, warn, full = rug
+    if full:
+        rug_line = "✅ RugCheck: nessun rischio grave rilevato"
     else:
-        danger, warn = rug
-        rug_line = "✅ Nessun rischio grave rilevato"
-        if warn:
-            rug_line += "\n⚠️ Avvisi: " + html.escape(", ".join(warn[:4]))
+        rug_line = (
+            "⚠️ Controllo PARZIALE (RugCheck non disponibile): ok solo su "
+            "mint/freeze authority. Verifica a mano i wallet principali su rugcheck.xyz"
+        )
+    if warn:
+        rug_line += "\n⚠️ Avvisi: " + html.escape(", ".join(warn[:4]))
 
     socials = [
         f'<a href="{html.escape(l.get("url", ""))}">{html.escape(l.get("type") or l.get("label") or "link")}</a>'
@@ -197,7 +256,7 @@ def build_message(p, info, rug):
 
     return (
         f"🔔 <b>{name}</b> (${symbol})\n"
-        f"Prezzo: ${price:.8g}\n"
+        f"Prezzo: ${fmt_price(price)}\n"
         f"Liquidità: ${liq:,.0f} | Volume 1h: ${vol1:,.0f}\n"
         f"Variazione: 5m {ch.get('m5', 0)}% · 1h {ch.get('h1', 0)}%\n"
         f"Acquisti/vendite 1h: {tx.get('buys', 0)}/{tx.get('sells', 0)}\n"
@@ -206,7 +265,7 @@ def build_message(p, info, rug):
         f"Social: {social_line}\n\n"
         f"{rug_line}\n\n"
         f"💰 Se decidi di comprare: max ${max_trade:.2f}\n"
-        f"🛑 Stop-loss suggerito: ${stop_price:.8g} (-{STOP_LOSS_PCT}%), da impostare tu\n"
+        f"🛑 Stop-loss suggerito: ${fmt_price(stop_price)} (-{STOP_LOSS_PCT}%), da impostare tu\n"
         f'<a href="{html.escape(p.get("url", ""))}">Apri su DexScreener</a>\n\n'
         f"Non è un consiglio finanziario. Può andare a zero."
     )
@@ -232,9 +291,12 @@ def main():
     for addr, p in hits:
         if sent >= MAX_ALERTS_PER_RUN:
             break
-        rug = rugcheck(addr)
+        rug = safety_check(addr)
+        if rug is None:
+            print("Nessun controllo di sicurezza disponibile, salto:", addr)
+            continue  # riproverà alla prossima scansione
         seen[addr] = time.time()  # non rivalutarlo più
-        if rug is not None and rug[0]:
+        if rug[0]:
             print("Scartato per rischi gravi:", addr, rug[0])
             continue
         send_telegram(build_message(p, cands[addr], rug))
